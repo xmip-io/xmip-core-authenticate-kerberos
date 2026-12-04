@@ -53,6 +53,7 @@ pub use enc_ticket_part::EncTicketPart;
 pub use settings::SETTINGS;
 
 use authenticate::clock::{Clock, Window};
+use authenticate::mechanism;
 use authenticate::replay::Replay;
 use authenticate::{AuthenticateError, Authenticator, Conclusion};
 use context::Verified;
@@ -61,7 +62,7 @@ use identify::Presented;
 use identify::evidence::{self, KERBEROS_AP_REQ};
 use identify::kerberos::Ticket;
 use identify::{ServicePrincipalName, UserPrincipalName};
-use xcore::{Mechanism, mechanism};
+use xcore::Mechanism;
 
 /// One service key the node holds: the base key for a service principal at a
 /// key version.
