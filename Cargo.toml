@@ -3,7 +3,7 @@ name = "xmip-core-authenticate-kerberos"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-authenticate-kerberos"
+repository = "https://github.com/xmip-io/xmip-core-authenticate-kerberos"
 description = "Authenticate by kerberos: verifies a service ticket with the node's keytab."
 publish.workspace = true
 

@@ -1,7 +1,7 @@
 # xmip-core-authenticate-kerberos
 
 Authenticate by kerberos: verifies an AP-REQ — its service ticket with the node's keytab, its authenticator with the ticket's session key. A technology of
-[xmip-core-authenticate](https://github.com/IlleNilsson/xmip-core-authenticate).
+[xmip-core-authenticate](https://github.com/xmip-io/xmip-core-authenticate).
 
 It decrypts the service ticket of an AP-REQ with the node's
 aes256-cts-hmac-sha1-96 key (RFC 3962, key usage 2) and checks the service
@@ -29,4 +29,4 @@ here.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
