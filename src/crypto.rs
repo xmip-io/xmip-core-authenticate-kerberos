@@ -11,8 +11,9 @@
 //! implemented, and any other is refused by name where a ticket names it.
 
 use aes::Aes256;
-use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, InvalidLength, KeyInit};
 use authenticate::AuthenticateError;
+use authenticate::zeroed::Zeroizing;
 use codec::digest::{hmac_sha1, pbkdf2_hmac_sha1};
 
 /// `aes256-cts-hmac-sha1-96`, RFC 3962.
@@ -29,35 +30,51 @@ const BLOCK: usize = 16;
 const MAC_LENGTH: usize = 12;
 
 /// Decrypt an etype-18 ciphertext under `base_key` for `usage`, checksum and
-/// confounder removed.
+/// confounder removed, zeroed as it is dropped.
 ///
 /// # Errors
 ///
 /// Where the ciphertext is too short to hold a confounder and a checksum, or
 /// its checksum does not match — the reason names which.
-pub fn decrypt(base_key: &[u8], usage: u32, message: &[u8]) -> Result<Vec<u8>, AuthenticateError> {
-    if message.len() < BLOCK + MAC_LENGTH {
+pub fn decrypt(
+    base_key: &[u8],
+    usage: u32,
+    message: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AuthenticateError> {
+    let Some((ciphertext, mac)) = message
+        .len()
+        .checked_sub(MAC_LENGTH)
+        .and_then(|at| message.split_at_checked(at))
+        .filter(|(ciphertext, _)| ciphertext.len() >= BLOCK)
+    else {
         return Err(AuthenticateError::new(
             "the Kerberos ciphertext is too short to hold a confounder and its checksum",
         ));
-    }
+    };
     let base = cipher(base_key)?;
     let ke = derive(&base, usage, 0xAA);
     let ki = derive(&base, usage, 0x55);
+    let mut plaintext = cbc_cts_decrypt(&cipher(&*ke)?, ciphertext)?;
 
-    let (ciphertext, mac) = message.split_at(message.len() - MAC_LENGTH);
-    let plaintext = cbc_cts_decrypt(&cipher(&ke)?, ciphertext)?;
-
-    if !codec::constant_time::equal(&hmac_sha1(&ki, &plaintext)[..MAC_LENGTH], mac) {
+    let checksum = hmac_sha1(&*ki, &plaintext);
+    let held = checksum
+        .get(..MAC_LENGTH)
+        .is_some_and(|truncated| codec::constant_time::equal(truncated, mac));
+    if !held {
         return Err(AuthenticateError::new(
             "the Kerberos ticket's checksum does not match: it was not sealed under this key",
         ));
     }
-    Ok(plaintext[BLOCK..].to_vec())
+    // The confounder goes, a block the ciphertext was checked to hold; what
+    // follows moves to the front of the same buffer, zeroed whole as it is
+    // dropped.
+    plaintext.drain(..BLOCK);
+    Ok(plaintext)
 }
 
 /// The base key a password and salt derive to, RFC 3962 section 4:
 /// PBKDF2-HMAC-SHA1 to a tentative key, then DK with the string `kerberos`.
+/// Both are zeroed as they are dropped.
 ///
 /// # Errors
 ///
@@ -67,92 +84,122 @@ pub fn string_to_key(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
-) -> Result<Vec<u8>, AuthenticateError> {
-    let mut tentative = [0u8; KEY_LENGTH];
-    pbkdf2_hmac_sha1(password, salt, iterations, &mut tentative);
-    let cipher = cipher(&tentative)?;
+) -> Result<Zeroizing<[u8; KEY_LENGTH]>, AuthenticateError> {
+    let mut tentative = Zeroizing::new([0u8; KEY_LENGTH]);
+    pbkdf2_hmac_sha1(password, salt, iterations, tentative.as_mut_slice());
+    let cipher = cipher(tentative.as_slice())?;
     Ok(derive_from(&cipher, b"kerberos"))
 }
 
 fn cipher(key: &[u8]) -> Result<Aes256, AuthenticateError> {
-    if key.len() != KEY_LENGTH {
-        return Err(AuthenticateError::new(
-            "an aes256-cts-hmac-sha1-96 key is thirty-two bytes",
-        ));
-    }
-    Aes256::new_from_slice(key)
-        .map_err(|_| AuthenticateError::new("an AES-256 key is thirty-two bytes"))
+    // The one way a key is refused is its length, which the words say.
+    Aes256::new_from_slice(key).map_err(|InvalidLength| {
+        AuthenticateError::new("an aes256-cts-hmac-sha1-96 key is thirty-two bytes")
+    })
 }
 
 /// DK(base, usage as four bytes then `variant`), RFC 3961 section 5.1.
-fn derive(base: &Aes256, usage: u32, variant: u8) -> Vec<u8> {
+fn derive(base: &Aes256, usage: u32, variant: u8) -> Zeroizing<[u8; KEY_LENGTH]> {
     let [first, second, third, fourth] = usage.to_be_bytes();
     derive_from(base, &[first, second, third, fourth, variant])
 }
 
-/// DK(base, constant): DR then, for AES, an identity random-to-key.
-fn derive_from(base: &Aes256, constant: &[u8]) -> Vec<u8> {
+/// DK(base, constant): DR, a block encrypted after the last, then, for AES,
+/// an identity random-to-key.
+fn derive_from(base: &Aes256, constant: &[u8]) -> Zeroizing<[u8; KEY_LENGTH]> {
+    let mut key = Zeroizing::new([0u8; KEY_LENGTH]);
     let mut block = n_fold::<BLOCK>(constant);
-    let mut material = Vec::with_capacity(KEY_LENGTH);
-    while material.len() < KEY_LENGTH {
+    let (blocks, _) = key.as_chunks_mut::<BLOCK>();
+    for chunk in blocks {
         let mut cipher_block = Array::from(block);
         base.encrypt_block(&mut cipher_block);
         block = cipher_block.into();
-        material.extend_from_slice(&block);
+        *chunk = block;
     }
-    material.truncate(KEY_LENGTH);
-    material
+    key
 }
 
-/// The `n`-fold of `input` to `N` bytes, RFC 3961 section 5.1.
+/// The `n`-fold of `input` to `N` bytes, RFC 3961 section 5.1: `input`
+/// repeated, each time rotated thirteen bits further, to the least common
+/// multiple of the two lengths, then added up `N` bytes at a time. Only the
+/// constants this module names are folded, so an input with no length folds
+/// to zeros rather than panic.
 fn n_fold<const N: usize>(input: &[u8]) -> [u8; N] {
-    let in_len = input.len();
-    let lcm = N / gcd(N, in_len) * in_len;
-    let mut stretched = vec![0u8; lcm];
-    for (rep, chunk) in stretched.chunks_mut(in_len).enumerate() {
-        chunk.copy_from_slice(&rotate_right(input, 13 * rep));
-    }
+    const { assert!(N > 0, "a fold is to one byte or more") };
     let mut sum = [0u8; N];
+    let Some(length) = N
+        .checked_div(gcd(N, input.len()))
+        .and_then(|times| times.checked_mul(input.len()))
+        .filter(|length| *length > 0)
+    else {
+        return sum;
+    };
+    let mut stretched = Vec::with_capacity(length);
+    let mut bits = 0usize;
+    while stretched.len() < length {
+        stretched.extend(rotate_right(input, bits));
+        bits = bits.saturating_add(13);
+    }
     for chunk in stretched.chunks(N) {
         ones_complement_add(&mut sum, chunk);
     }
     sum
 }
 
-/// `input` as a big-endian bit string, rotated right by `bits`.
+/// `input` as a big-endian bit string, rotated right by `bits`: by whole
+/// bytes first, then each byte taking the low bits of the one before it,
+/// the first the last's.
 fn rotate_right(input: &[u8], bits: usize) -> Vec<u8> {
-    let total = input.len() * 8;
-    let bits = bits % total;
-    let mut out = vec![0u8; input.len()];
-    for target in 0..total {
-        let source = (target + total - bits) % total;
-        let bit = (input[source / 8] >> (7 - source % 8)) & 1;
-        out[target / 8] |= bit << (7 - target % 8);
+    let mut out = input.to_vec();
+    let Some(shift) = input
+        .len()
+        .checked_mul(8)
+        .and_then(|total| bits.checked_rem(total))
+    else {
+        return out;
+    };
+    out.rotate_right(shift / 8);
+    let Ok(rest) = u32::try_from(shift % 8) else {
+        return out;
+    };
+    let mut before = out.last().copied().unwrap_or_default();
+    for byte in &mut out {
+        let [_, shifted] = u16::from_be_bytes([before, *byte])
+            .wrapping_shr(rest)
+            .to_be_bytes();
+        before = *byte;
+        *byte = shifted;
     }
     out
 }
 
 /// Add `addend` to `sum` with end-around carry, both big-endian.
 fn ones_complement_add(sum: &mut [u8], addend: &[u8]) {
-    let width = sum.len();
+    // Two bytes and a carry come to 511 at most: wrapping never wraps.
     let mut carry = 0u16;
-    for index in (0..width).rev() {
-        let total = u16::from(sum[index]) + u16::from(addend[index]) + carry;
-        sum[index] = total.to_le_bytes()[0];
-        carry = total >> 8;
+    for (byte, other) in sum.iter_mut().zip(addend).rev() {
+        let [high, low] = u16::from(*byte)
+            .wrapping_add(u16::from(*other))
+            .wrapping_add(carry)
+            .to_be_bytes();
+        *byte = low;
+        carry = u16::from(high);
     }
-    let mut index = width;
     while carry != 0 {
-        index = if index == 0 { width } else { index } - 1;
-        let total = u16::from(sum[index]) + carry;
-        sum[index] = total.to_le_bytes()[0];
-        carry = total >> 8;
+        for byte in sum.iter_mut().rev() {
+            let [high, low] = u16::from(*byte).wrapping_add(carry).to_be_bytes();
+            *byte = low;
+            carry = u16::from(high);
+            if carry == 0 {
+                break;
+            }
+        }
     }
 }
 
 const fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        (a, b) = (b, a % b);
+    while let Some(rest) = a.checked_rem(b) {
+        (a, b) = (b, rest);
     }
     a
 }
@@ -171,36 +218,39 @@ fn xor(a: [u8; BLOCK], b: &[u8]) -> [u8; BLOCK] {
     out
 }
 
-/// CBC decryption with ciphertext stealing, RFC 3962, IV of zero.
-fn cbc_cts_decrypt(cipher: &Aes256, data: &[u8]) -> Result<Vec<u8>, AuthenticateError> {
-    let length = data.len();
-    if length < BLOCK {
-        return Err(AuthenticateError::new(
-            "the Kerberos ciphertext is shorter than one block",
-        ));
-    }
+/// CBC decryption with ciphertext stealing, RFC 3962, IV of zero, into a
+/// buffer zeroed as it is dropped.
+fn cbc_cts_decrypt(cipher: &Aes256, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, AuthenticateError> {
     if let Ok(block) = <&[u8; BLOCK]>::try_from(data) {
-        return Ok(aes_decrypt_block(cipher, block).to_vec());
+        return Ok(Zeroizing::new(aes_decrypt_block(cipher, block).to_vec()));
     }
 
     // Every block but the last two in order; the last, short or whole, was
     // sent before the one ahead of it, whose decryption lends it its tail.
-    let blocks = length.div_ceil(BLOCK);
-    let (whole, _) = data.as_chunks::<BLOCK>();
-    let (before, rest) = whole.split_at(blocks - 2);
-    let penultimate = rest[0];
-    let truncated = &data[(blocks - 1) * BLOCK..];
+    let (before, penultimate, last) = match data.as_chunks::<BLOCK>() {
+        ([before @ .., penultimate, last], []) => (before, penultimate, last.as_slice()),
+        ([before @ .., penultimate], tail) if !tail.is_empty() => (before, penultimate, tail),
+        _ => {
+            return Err(AuthenticateError::new(
+                "the Kerberos ciphertext is shorter than one block",
+            ));
+        }
+    };
 
-    let mut second_to_last = aes_decrypt_block(cipher, &penultimate);
-    second_to_last[..truncated.len()].copy_from_slice(truncated);
+    let mut second_to_last = aes_decrypt_block(cipher, penultimate);
+    second_to_last
+        .get_mut(..last.len())
+        .ok_or_else(|| AuthenticateError::new("the Kerberos ciphertext's last block is too long"))?
+        .copy_from_slice(last);
 
     let mut previous = [0u8; BLOCK];
-    let mut plaintext = Vec::with_capacity(blocks * BLOCK);
-    for block in before.iter().chain([&second_to_last, &penultimate]) {
+    // A block more than the data at most, so the buffer never moves.
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(data.len().saturating_add(BLOCK)));
+    for block in before.iter().chain([&second_to_last, penultimate]) {
         plaintext.extend_from_slice(&xor(aes_decrypt_block(cipher, block), &previous));
         previous = *block;
     }
-    plaintext.truncate(length);
+    plaintext.truncate(data.len());
     Ok(plaintext)
 }
 
@@ -237,7 +287,7 @@ pub(crate) mod tests {
             let start = index * BLOCK;
             let end = (start + BLOCK).min(length);
             block[..end - start].copy_from_slice(&plaintext[start..end]);
-            let cipher_block = encrypt(super::xor(block, &previous));
+            let cipher_block = encrypt(xor(block, &previous));
             encrypted.push(cipher_block);
             previous = cipher_block;
         }
@@ -257,15 +307,15 @@ pub(crate) mod tests {
         confounder: [u8; 16],
         data: &[u8],
     ) -> Vec<u8> {
-        let cipher = super::cipher(base_key).expect("the test's key should be thirty-two bytes");
+        let cipher = cipher(base_key).expect("the test's key should be thirty-two bytes");
         let ke = derive(&cipher, usage, 0xAA);
         let ki = derive(&cipher, usage, 0x55);
         let mut plaintext = Vec::with_capacity(confounder.len() + data.len());
         plaintext.extend_from_slice(&confounder);
         plaintext.extend_from_slice(data);
-        let ke = super::cipher(&ke).expect("Ke should be thirty-two bytes");
+        let ke = super::cipher(ke.as_slice()).expect("Ke should be thirty-two bytes");
         let mut message = cbc_cts_encrypt(&ke, &plaintext);
-        message.extend_from_slice(&super::hmac_sha1(&ki, &plaintext)[..MAC_LENGTH]);
+        message.extend_from_slice(&hmac_sha1(ki.as_slice(), &plaintext)[..MAC_LENGTH]);
         message
     }
 
@@ -285,14 +335,14 @@ pub(crate) mod tests {
 
     #[test]
     fn ciphertext_stealing_is_its_own_inverse_at_every_length() {
-        let cipher = super::cipher(&[7u8; 32]).expect("the test's key should be thirty-two bytes");
+        let cipher = cipher(&[7u8; 32]).expect("the test's key should be thirty-two bytes");
         for length in [16usize, 17, 31, 32, 33, 48, 61] {
             let plaintext = Vec::from_fn(length, |byte| u8::try_from(byte).unwrap_or(0));
             let ciphertext = cbc_cts_encrypt(&cipher, &plaintext);
 
             assert_eq!(ciphertext.len(), length);
             assert_eq!(
-                cbc_cts_decrypt(&cipher, &ciphertext).expect("the ciphertext should decrypt"),
+                *cbc_cts_decrypt(&cipher, &ciphertext).expect("the ciphertext should decrypt"),
                 plaintext
             );
         }
@@ -306,7 +356,7 @@ pub(crate) mod tests {
         let plaintext = decrypt(&key, TICKET_KEY_USAGE, &message)
             .expect("a message should decrypt under the key it was sealed under");
 
-        assert_eq!(plaintext, b"the sealed ticket part");
+        assert_eq!(*plaintext, b"the sealed ticket part");
     }
 
     #[test]

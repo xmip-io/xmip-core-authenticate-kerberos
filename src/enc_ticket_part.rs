@@ -12,6 +12,7 @@
 
 use asn1::{Element, SEQUENCE, application};
 use authenticate::AuthenticateError;
+use authenticate::zeroed::Zeroizing;
 use identify::kerberos::{principal, required, string, time, written};
 
 /// The application tag of an `EncTicketPart`.
@@ -39,8 +40,8 @@ pub struct EncTicketPart {
 pub struct SessionKey {
     /// The encryption type the key is for: 18 is `aes256-cts-hmac-sha1-96`.
     pub key_type: u32,
-    /// The key itself.
-    pub value: Vec<u8>,
+    /// The key itself, zeroed as it is dropped.
+    pub value: Zeroizing<Vec<u8>>,
 }
 
 /// The key is a secret and not printed; its type says which it is.
@@ -91,7 +92,7 @@ impl EncTicketPart {
             key_type: required(&key, 0, "session key type")?
                 .integer()
                 .ok_or_else(|| AuthenticateError::new("the session key's type is not read"))?,
-            value: required(&key, 1, "session key value")?.content.to_vec(),
+            value: Zeroizing::new(required(&key, 1, "session key value")?.content.to_vec()),
         };
 
         Ok(Self {

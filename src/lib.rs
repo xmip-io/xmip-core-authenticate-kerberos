@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "opens an AP-REQ a Party sent: a length or offset that does not fit is \
+                  refused, never a panic; the tests index what they wrote themselves"
+    )
+)]
 
 //! Authenticate by kerberos: verifies an AP-REQ — its service ticket with
 //! the node's keytab, and its authenticator with the ticket's session key.
@@ -57,6 +66,7 @@ use std::fmt;
 use authenticate::clock::{Clock, Window};
 use authenticate::mechanism;
 use authenticate::replay::Replay;
+use authenticate::zeroed::Zeroizing;
 use authenticate::{AuthenticateError, Authenticator, Conclusion};
 use context::Verified;
 use crypto::{AES256_CTS_HMAC_SHA1_96, AUTHENTICATOR_KEY_USAGE, TICKET_KEY_USAGE};
@@ -72,18 +82,20 @@ use xcore::Mechanism;
 pub struct KeyEntry {
     principal: String,
     version: Option<u32>,
-    base_key: Vec<u8>,
+    /// Zeroed as it is dropped.
+    base_key: Zeroizing<Vec<u8>>,
 }
 
 impl KeyEntry {
     /// A key for `principal` (`HTTP/xmip.example@EXAMPLE.COM`) at `version`,
-    /// as thirty-two raw bytes.
+    /// as thirty-two raw bytes, kept where they are and zeroed as the entry
+    /// is dropped.
     #[must_use]
     pub fn new(principal: impl Into<String>, version: Option<u32>, base_key: Vec<u8>) -> Self {
         Self {
             principal: principal.into(),
             version,
-            base_key,
+            base_key: Zeroizing::new(base_key),
         }
     }
 
@@ -101,7 +113,7 @@ impl KeyEntry {
         iterations: u32,
     ) -> Result<Self, AuthenticateError> {
         let base_key = crypto::string_to_key(password, salt, iterations)?;
-        Ok(Self::new(principal, version, base_key))
+        Ok(Self::new(principal, version, base_key.to_vec()))
     }
 
     fn opens(&self, principal: &str, version: Option<u32>) -> bool {
@@ -173,11 +185,12 @@ impl Verifier {
 
     /// The AP-REQ its base64 proof carries.
     fn ticket_of(presented: &Presented) -> Result<Ticket, AuthenticateError> {
-        let encoded = presented.proof(evidence::KERBEROS_AP_REQ).ok_or_else(|| {
+        let encoded = presented.proof(KERBEROS_AP_REQ).ok_or_else(|| {
             AuthenticateError::new(format!("no {KERBEROS_AP_REQ} proof was presented"))
         })?;
-        let bytes = codec::base64::decode(encoded.trim())
-            .map_err(|_| AuthenticateError::new("the AP-REQ is not base64"))?;
+        let bytes = codec::base64::decode(encoded.trim()).map_err(|cause| {
+            AuthenticateError::new(format!("the AP-REQ is not base64: {cause}"))
+        })?;
         Ticket::from_negotiate(&bytes)?
             .ok_or_else(|| AuthenticateError::new("the Negotiate token carries no Kerberos ticket"))
     }
@@ -314,6 +327,7 @@ mod tests {
     use super::*;
     use crate::authenticator::tests::authenticator;
     use crate::enc_ticket_part::tests::{ap_req, enc_ticket_part};
+    use std::assert_matches;
     use xcore::settings::{Given, given};
 
     const NOW: i64 = 1_800_000_000;
@@ -356,8 +370,7 @@ mod tests {
     }
 
     fn presented(token: &str) -> Presented {
-        Presented::passed(mechanism::kerberos(), PRINCIPAL)
-            .with_proof(evidence::KERBEROS_AP_REQ, token)
+        Presented::passed(mechanism::kerberos(), PRINCIPAL).with_proof(KERBEROS_AP_REQ, token)
     }
 
     #[test]
@@ -542,7 +555,7 @@ mod tests {
         let other = ["HTTP", "other.example"];
         let claim = Presented::passed(mechanism::kerberos(), "HTTP/other.example@EXAMPLE.COM")
             .with_proof(
-                evidence::KERBEROS_AP_REQ,
+                KERBEROS_AP_REQ,
                 token(&other, &KEY, &["alice"], NOW - 3_600, NOW + 3_600),
             );
 
@@ -576,7 +589,7 @@ mod tests {
     #[test]
     fn a_ticket_whose_service_is_not_the_claim_is_refused() {
         let claim = Presented::passed(mechanism::kerberos(), "HTTP/wrong.example@EXAMPLE.COM")
-            .with_proof(evidence::KERBEROS_AP_REQ, alice());
+            .with_proof(KERBEROS_AP_REQ, alice());
 
         let failure = verifier()
             .verify(&claim)
@@ -592,7 +605,7 @@ mod tests {
         for spelling in ["HTTP/XMIP.Example@example.com", "HTTP/xmip.example"] {
             let claim = Presented::passed(mechanism::kerberos(), spelling)
                 .with_evidence(evidence::PRINCIPAL_SERVICE, "HTTP/xmip.example@example.com")
-                .with_proof(evidence::KERBEROS_AP_REQ, &token);
+                .with_proof(KERBEROS_AP_REQ, &token);
 
             let conclusion = verifier()
                 .conclude(&claim)
@@ -603,7 +616,7 @@ mod tests {
                 Some("Alice@example.com"),
                 "{spelling}"
             );
-            assert!(conclusion.learned(evidence::KERBEROS_CLIENT).is_some());
+            assert_matches!(conclusion.learned(evidence::KERBEROS_CLIENT), Some(_));
         }
     }
 
@@ -617,7 +630,7 @@ mod tests {
             NOW + 3_600,
         );
         let cased = Presented::passed(mechanism::kerberos(), "http/xmip.example@EXAMPLE.COM")
-            .with_proof(evidence::KERBEROS_AP_REQ, &token);
+            .with_proof(KERBEROS_AP_REQ, &token);
         let filed = presented(&token)
             .with_evidence(evidence::PRINCIPAL_SERVICE, "HTTP/xmip.example@other.com");
 
@@ -650,7 +663,7 @@ mod tests {
             .expect("the password should derive a key");
         let claim = presented(&token(
             SERVICE,
-            &base_key,
+            base_key.as_slice(),
             &["bob"],
             NOW - 3_600,
             NOW + 3_600,

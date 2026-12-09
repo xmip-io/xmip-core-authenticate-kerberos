@@ -19,7 +19,7 @@ use crate::{KeyEntry, Verifier};
 
 /// How far a client's clock may be off the node's, five minutes as RFC 4120
 /// section 1.6 suggests.
-pub const CLOCK_SKEW: Duration = Duration::from_secs(300);
+pub const CLOCK_SKEW: Duration = Duration::from_mins(5);
 
 /// How many authenticators the node keeps within their skew before it
 /// refuses the next rather than forget one.
@@ -74,9 +74,7 @@ impl Verifier {
         keytab: Vec<KeyEntry>,
         given: &[(String, Given)],
     ) -> Result<Self, AuthenticateError> {
-        let read = SETTINGS
-            .read(Applies::Receive, given)
-            .map_err(|refused| AuthenticateError::new(refused.to_string()))?;
+        let read = SETTINGS.read(Applies::Receive, given)?;
         let capacity = usize::try_from(read.integer("replay_capacity")).unwrap_or(usize::MAX);
         Ok(Self {
             keytab,
