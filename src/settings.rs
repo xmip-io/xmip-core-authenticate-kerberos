@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn the_declaration_is_sound_and_its_defaults_are_the_verifiers() {
-        assert_eq!(SETTINGS.problems(), Vec::<String>::new());
+        SETTINGS.assert_sound();
         let read = SETTINGS.read(Applies::Receive, &[]).expect("the defaults");
 
         assert_eq!(read.duration("clock_skew"), CLOCK_SKEW);

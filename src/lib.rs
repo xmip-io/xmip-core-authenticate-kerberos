@@ -301,6 +301,7 @@ mod tests {
     use super::*;
     use crate::authenticator::tests::authenticator;
     use crate::enc_ticket_part::tests::{ap_req, enc_ticket_part};
+    use xcore::settings::{Given, given};
 
     const NOW: i64 = 1_800_000_000;
     const KEY: [u8; 32] = [7u8; 32];
@@ -412,27 +413,22 @@ mod tests {
             NOW + 3_600,
             &authenticator(REALM, &["alice"], NOW - 90, 1),
         );
-        let configured = |given: &[(&str, xcore::settings::Given)]| {
-            let given: Vec<_> = given
-                .iter()
-                .map(|(name, value)| ((*name).to_string(), value.clone()))
-                .collect();
+        let configured = |written: &[(String, Given)]| {
             Verifier::configured(
                 vec![KeyEntry::new(PRINCIPAL, Some(3), KEY.to_vec())],
-                &given,
+                written,
             )
             .expect("configured")
             .with_clock(|| NOW)
         };
-        let text = |value: &str| xcore::settings::Given::Text(value.to_string());
 
         configured(&[])
             .verify(&presented(&skewed))
             .expect("ninety seconds is within the default five minutes");
-        let tight = configured(&[("clock_skew", text("1m"))])
+        let tight = configured(&[given("clock_skew", "1m")])
             .verify(&presented(&skewed))
             .expect_err("ninety seconds is beyond one minute");
-        let small = configured(&[("replay_capacity", xcore::settings::Given::Integer(1))]);
+        let small = configured(&[("replay_capacity".to_string(), Given::Integer(1))]);
         small.verify(&presented(&alice())).expect("the first");
         let full = small
             .verify(&presented(&skewed))
