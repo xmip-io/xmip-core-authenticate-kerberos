@@ -42,8 +42,8 @@ pub fn decrypt(base_key: &[u8], usage: u32, message: &[u8]) -> Result<Vec<u8>, A
         ));
     }
     let base = cipher(base_key)?;
-    let ke = derive(&base, usage, 0xAA)?;
-    let ki = derive(&base, usage, 0x55)?;
+    let ke = derive(&base, usage, 0xAA);
+    let ki = derive(&base, usage, 0x55);
 
     let (ciphertext, mac) = message.split_at(message.len() - MAC_LENGTH);
     let plaintext = cbc_cts_decrypt(&cipher(&ke)?, ciphertext)?;
@@ -71,7 +71,7 @@ pub fn string_to_key(
     let mut tentative = [0u8; KEY_LENGTH];
     pbkdf2_hmac_sha1(password, salt, iterations, &mut tentative);
     let cipher = cipher(&tentative)?;
-    derive_from(&cipher, b"kerberos")
+    Ok(derive_from(&cipher, b"kerberos"))
 }
 
 fn cipher(key: &[u8]) -> Result<Aes256, AuthenticateError> {
@@ -85,17 +85,14 @@ fn cipher(key: &[u8]) -> Result<Aes256, AuthenticateError> {
 }
 
 /// DK(base, usage as four bytes then `variant`), RFC 3961 section 5.1.
-fn derive(base: &Aes256, usage: u32, variant: u8) -> Result<Vec<u8>, AuthenticateError> {
-    let mut constant = usage.to_be_bytes().to_vec();
-    constant.push(variant);
-    derive_from(base, &constant)
+fn derive(base: &Aes256, usage: u32, variant: u8) -> Vec<u8> {
+    let [first, second, third, fourth] = usage.to_be_bytes();
+    derive_from(base, &[first, second, third, fourth, variant])
 }
 
 /// DK(base, constant): DR then, for AES, an identity random-to-key.
-fn derive_from(base: &Aes256, constant: &[u8]) -> Result<Vec<u8>, AuthenticateError> {
-    let mut block: [u8; BLOCK] = n_fold(constant, BLOCK)
-        .try_into()
-        .map_err(|_| AuthenticateError::new("n-fold produced the wrong length"))?;
+fn derive_from(base: &Aes256, constant: &[u8]) -> Vec<u8> {
+    let mut block = n_fold::<BLOCK>(constant);
     let mut material = Vec::with_capacity(KEY_LENGTH);
     while material.len() < KEY_LENGTH {
         let mut cipher_block = Array::from(block);
@@ -104,19 +101,19 @@ fn derive_from(base: &Aes256, constant: &[u8]) -> Result<Vec<u8>, AuthenticateEr
         material.extend_from_slice(&block);
     }
     material.truncate(KEY_LENGTH);
-    Ok(material)
+    material
 }
 
-/// The `n`-fold of `input` to `out_len` bytes, RFC 3961 section 5.1.
-fn n_fold(input: &[u8], out_len: usize) -> Vec<u8> {
+/// The `n`-fold of `input` to `N` bytes, RFC 3961 section 5.1.
+fn n_fold<const N: usize>(input: &[u8]) -> [u8; N] {
     let in_len = input.len();
-    let lcm = out_len / gcd(out_len, in_len) * in_len;
+    let lcm = N / gcd(N, in_len) * in_len;
     let mut stretched = vec![0u8; lcm];
     for (rep, chunk) in stretched.chunks_mut(in_len).enumerate() {
         chunk.copy_from_slice(&rotate_right(input, 13 * rep));
     }
-    let mut sum = vec![0u8; out_len];
-    for chunk in stretched.chunks(out_len) {
+    let mut sum = [0u8; N];
+    for chunk in stretched.chunks(N) {
         ones_complement_add(&mut sum, chunk);
     }
     sum
@@ -160,8 +157,8 @@ const fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-fn aes_decrypt_block(cipher: &Aes256, block: &[u8]) -> [u8; BLOCK] {
-    let mut buffer = Array::try_from(block).expect("a block of sixteen bytes");
+fn aes_decrypt_block(cipher: &Aes256, block: &[u8; BLOCK]) -> [u8; BLOCK] {
+    let mut buffer = Array::from(*block);
     cipher.decrypt_block(&mut buffer);
     buffer.into()
 }
@@ -182,38 +179,24 @@ fn cbc_cts_decrypt(cipher: &Aes256, data: &[u8]) -> Result<Vec<u8>, Authenticate
             "the Kerberos ciphertext is shorter than one block",
         ));
     }
-    if length == BLOCK {
-        return Ok(aes_decrypt_block(cipher, data).to_vec());
+    if let Ok(block) = <&[u8; BLOCK]>::try_from(data) {
+        return Ok(aes_decrypt_block(cipher, block).to_vec());
     }
 
+    // Every block but the last two in order; the last, short or whole, was
+    // sent before the one ahead of it, whose decryption lends it its tail.
     let blocks = length.div_ceil(BLOCK);
-    let last = if length.is_multiple_of(BLOCK) {
-        BLOCK
-    } else {
-        length % BLOCK
-    };
-    let mut ordered: Vec<[u8; BLOCK]> = Vec::with_capacity(blocks);
-    for index in 0..blocks - 2 {
-        let mut block = [0u8; BLOCK];
-        block.copy_from_slice(&data[index * BLOCK..index * BLOCK + BLOCK]);
-        ordered.push(block);
-    }
+    let (whole, _) = data.as_chunks::<BLOCK>();
+    let (before, rest) = whole.split_at(blocks - 2);
+    let penultimate = rest[0];
+    let truncated = &data[(blocks - 1) * BLOCK..];
 
-    let penultimate = &data[(blocks - 2) * BLOCK..(blocks - 2) * BLOCK + BLOCK];
-    let mut penultimate_block = [0u8; BLOCK];
-    penultimate_block.copy_from_slice(penultimate);
-    let truncated = &data[(blocks - 1) * BLOCK..(blocks - 1) * BLOCK + last];
-
-    let recovered = aes_decrypt_block(cipher, &penultimate_block);
-    let mut second_to_last = [0u8; BLOCK];
-    second_to_last[..last].copy_from_slice(truncated);
-    second_to_last[last..].copy_from_slice(&recovered[last..]);
-    ordered.push(second_to_last);
-    ordered.push(penultimate_block);
+    let mut second_to_last = aes_decrypt_block(cipher, &penultimate);
+    second_to_last[..truncated.len()].copy_from_slice(truncated);
 
     let mut previous = [0u8; BLOCK];
     let mut plaintext = Vec::with_capacity(blocks * BLOCK);
-    for block in &ordered {
+    for block in before.iter().chain([&second_to_last, &penultimate]) {
         plaintext.extend_from_slice(&xor(aes_decrypt_block(cipher, block), &previous));
         previous = *block;
     }
@@ -234,7 +217,12 @@ pub(crate) mod tests {
             <[u8; BLOCK]>::from(buffer)
         };
         if length == BLOCK {
-            return encrypt(plaintext.try_into().expect("a block")).to_vec();
+            return encrypt(
+                plaintext
+                    .try_into()
+                    .expect("a plaintext of one block should be sixteen bytes"),
+            )
+            .to_vec();
         }
         let blocks = length.div_ceil(BLOCK);
         let last = if length.is_multiple_of(BLOCK) {
@@ -269,12 +257,14 @@ pub(crate) mod tests {
         confounder: [u8; 16],
         data: &[u8],
     ) -> Vec<u8> {
-        let cipher = super::cipher(base_key).expect("a key");
-        let ke = derive(&cipher, usage, 0xAA).expect("Ke");
-        let ki = derive(&cipher, usage, 0x55).expect("Ki");
-        let mut plaintext = confounder.to_vec();
+        let cipher = super::cipher(base_key).expect("the test's key should be thirty-two bytes");
+        let ke = derive(&cipher, usage, 0xAA);
+        let ki = derive(&cipher, usage, 0x55);
+        let mut plaintext = Vec::with_capacity(confounder.len() + data.len());
+        plaintext.extend_from_slice(&confounder);
         plaintext.extend_from_slice(data);
-        let mut message = cbc_cts_encrypt(&super::cipher(&ke).expect("Ke"), &plaintext);
+        let ke = super::cipher(&ke).expect("Ke should be thirty-two bytes");
+        let mut message = cbc_cts_encrypt(&ke, &plaintext);
         message.extend_from_slice(&super::hmac_sha1(&ki, &plaintext)[..MAC_LENGTH]);
         message
     }
@@ -283,28 +273,26 @@ pub(crate) mod tests {
     fn n_fold_matches_the_rfc_3961_vector() {
         // RFC 3961 Appendix A: 64-fold("012345") = be072631276b1955.
         assert_eq!(
-            codec::hex::encode(&n_fold(b"012345", 8)),
+            codec::hex::encode(&n_fold::<8>(b"012345")),
             "be072631276b1955"
         );
         // 56-fold("password") = 78a07b6caf85fa.
         assert_eq!(
-            codec::hex::encode(&n_fold(b"password", 7)),
+            codec::hex::encode(&n_fold::<7>(b"password")),
             "78a07b6caf85fa"
         );
     }
 
     #[test]
     fn ciphertext_stealing_is_its_own_inverse_at_every_length() {
-        let cipher = super::cipher(&[7u8; 32]).expect("a key");
+        let cipher = super::cipher(&[7u8; 32]).expect("the test's key should be thirty-two bytes");
         for length in [16usize, 17, 31, 32, 33, 48, 61] {
-            let plaintext: Vec<u8> = (0..length)
-                .map(|byte| u8::try_from(byte).unwrap_or(0))
-                .collect();
+            let plaintext = Vec::from_fn(length, |byte| u8::try_from(byte).unwrap_or(0));
             let ciphertext = cbc_cts_encrypt(&cipher, &plaintext);
 
             assert_eq!(ciphertext.len(), length);
             assert_eq!(
-                cbc_cts_decrypt(&cipher, &ciphertext).expect("plain"),
+                cbc_cts_decrypt(&cipher, &ciphertext).expect("the ciphertext should decrypt"),
                 plaintext
             );
         }
@@ -315,7 +303,8 @@ pub(crate) mod tests {
         let key = [9u8; 32];
         let message = encrypt(&key, TICKET_KEY_USAGE, [3u8; 16], b"the sealed ticket part");
 
-        let plaintext = decrypt(&key, TICKET_KEY_USAGE, &message).expect("plain");
+        let plaintext = decrypt(&key, TICKET_KEY_USAGE, &message)
+            .expect("a message should decrypt under the key it was sealed under");
 
         assert_eq!(plaintext, b"the sealed ticket part");
     }
@@ -324,16 +313,21 @@ pub(crate) mod tests {
     fn a_message_sealed_under_another_key_fails_its_checksum() {
         let message = encrypt(&[9u8; 32], TICKET_KEY_USAGE, [3u8; 16], b"secret");
 
-        let failure = decrypt(&[1u8; 32], TICKET_KEY_USAGE, &message).expect_err("refused");
+        let failure = decrypt(&[1u8; 32], TICKET_KEY_USAGE, &message)
+            .expect_err("a message sealed under another key should be refused");
 
         assert!(failure.message.contains("checksum does not match"));
     }
 
     #[test]
     fn a_password_and_salt_derive_a_thirty_two_byte_key() {
-        let key = string_to_key(b"correct horse", b"EXAMPLE.COMalice", 4096).expect("a key");
-        let same = string_to_key(b"correct horse", b"EXAMPLE.COMalice", 4096).expect("a key");
-        let other = string_to_key(b"battery staple", b"EXAMPLE.COMalice", 4096).expect("a key");
+        let derived = |password: &[u8]| {
+            string_to_key(password, b"EXAMPLE.COMalice", 4096)
+                .expect("a password and salt should derive a key")
+        };
+        let key = derived(b"correct horse");
+        let same = derived(b"correct horse");
+        let other = derived(b"battery staple");
 
         assert_eq!(key.len(), 32);
         assert_eq!(key, same);

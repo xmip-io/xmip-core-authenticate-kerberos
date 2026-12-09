@@ -11,7 +11,7 @@
 use core::time::Duration;
 
 use authenticate::AuthenticateError;
-use authenticate::clock::Clock;
+use authenticate::clock::{Clock, seconds};
 use authenticate::replay::Replay;
 use xcore::settings::{Applies, Fixed, Given, Kind, Presence, Setting, Settings};
 
@@ -50,11 +50,6 @@ pub const SETTINGS: &Settings = &Settings {
         },
     ],
 };
-
-/// Whole seconds, as the capability's clock counts them.
-fn seconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-}
 
 impl Verifier {
     /// Verifies against this keytab with the defaults [`SETTINGS`] declares
@@ -98,7 +93,9 @@ mod tests {
     #[test]
     fn the_declaration_is_sound_and_its_defaults_are_the_verifiers() {
         SETTINGS.assert_sound();
-        let read = SETTINGS.read(Applies::Receive, &[]).expect("the defaults");
+        let read = SETTINGS
+            .read(Applies::Receive, &[])
+            .expect("the defaults should read");
 
         assert_eq!(read.duration("clock_skew"), CLOCK_SKEW);
         assert_eq!(read.integer("replay_capacity"), REPLAY_CAPACITY);
@@ -111,9 +108,8 @@ mod tests {
             ("clock_skew".to_string(), Given::Integer(300)),
         ];
 
-        let Err(refused) = Verifier::configured(Vec::new(), &given) else {
-            panic!("refused");
-        };
+        let refused = Verifier::configured(Vec::new(), &given)
+            .expect_err("a setting out of its range or of another kind should be refused");
 
         assert!(refused.message.contains("\"replay_capacity\""), "{refused}");
         assert!(refused.message.contains("\"clock_skew\""), "{refused}");

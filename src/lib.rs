@@ -52,6 +52,8 @@ pub mod settings;
 pub use enc_ticket_part::EncTicketPart;
 pub use settings::SETTINGS;
 
+use std::fmt;
+
 use authenticate::clock::{Clock, Window};
 use authenticate::mechanism;
 use authenticate::replay::Replay;
@@ -108,6 +110,16 @@ impl KeyEntry {
     }
 }
 
+/// The principal and the version: never the key.
+impl fmt::Debug for KeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("principal", &self.principal)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Whether two texts name the same service: the capability's own question
 /// where both are service principal names, and the text itself where either
 /// is not.
@@ -137,6 +149,7 @@ fn claims(presented: &Presented, service: &str) -> Result<(), AuthenticateError>
 
 /// The kerberos authenticator: the node's keytab, how far a clock may be
 /// off, and the authenticators already spent.
+#[derive(Debug)]
 pub struct Verifier {
     keytab: Vec<KeyEntry>,
     clock: Clock,
@@ -176,7 +189,8 @@ impl Verifier {
         ticket: &Ticket,
         presented: &Presented,
     ) -> Result<EncTicketPart, AuthenticateError> {
-        claims(presented, &ticket.service_principal())?;
+        let service = ticket.service_principal();
+        claims(presented, &service)?;
         if ticket.encryption_type != AES256_CTS_HMAC_SHA1_96 {
             return Err(AuthenticateError::new(format!(
                 "the ticket's encryption type is {} and this node decrypts \
@@ -187,11 +201,10 @@ impl Verifier {
         let key = self
             .keytab
             .iter()
-            .find(|entry| entry.opens(&ticket.service_principal(), ticket.key_version))
+            .find(|entry| entry.opens(&service, ticket.key_version))
             .ok_or_else(|| {
                 AuthenticateError::new(format!(
-                    "the node's keytab holds no key for '{}' at version {:?}",
-                    ticket.service_principal(),
+                    "the node's keytab holds no key for '{service}' at version {:?}",
                     ticket.key_version
                 ))
             })?;
@@ -349,7 +362,9 @@ mod tests {
 
     #[test]
     fn a_ticket_sealed_under_the_service_key_is_proven_and_proves_the_client() {
-        let conclusion = verifier().conclude(&presented(&alice())).expect("proven");
+        let conclusion = verifier()
+            .conclude(&presented(&alice()))
+            .expect("the ticket should be proven");
 
         assert_eq!(conclusion.verified, Verified::Proven);
         assert_eq!(conclusion.proven.as_deref(), Some("alice@EXAMPLE.COM"));
@@ -366,8 +381,13 @@ mod tests {
         let gate = verifier();
         let claim = presented(&alice());
 
-        assert_eq!(gate.verify(&claim).expect("proven"), Verified::Proven);
-        let replay = gate.verify(&claim).expect_err("a replay");
+        assert_eq!(
+            gate.verify(&claim).expect("the ticket should be proven"),
+            Verified::Proven
+        );
+        let replay = gate
+            .verify(&claim)
+            .expect_err("the AP-REQ should be refused as a replay");
 
         assert!(replay.message.contains("replay"), "{replay}");
     }
@@ -388,8 +408,11 @@ mod tests {
         );
         assert_ne!(once, again);
 
-        gate.verify(&presented(&once)).expect("proven");
-        let replay = gate.verify(&presented(&again)).expect_err("a replay");
+        gate.verify(&presented(&once))
+            .expect("the ticket should be proven");
+        let replay = gate
+            .verify(&presented(&again))
+            .expect_err("the AP-REQ should be refused as a replay");
         let later = made(
             SERVICE,
             &KEY,
@@ -400,7 +423,8 @@ mod tests {
         );
 
         assert!(replay.message.contains("replay"), "{replay}");
-        gate.verify(&presented(&later)).expect("another cusec");
+        gate.verify(&presented(&later))
+            .expect("another cusec should be another authenticator");
     }
 
     #[test]
@@ -418,21 +442,23 @@ mod tests {
                 vec![KeyEntry::new(PRINCIPAL, Some(3), KEY.to_vec())],
                 written,
             )
-            .expect("configured")
+            .expect("the settings should configure the verifier")
             .with_clock(|| NOW)
         };
 
         configured(&[])
             .verify(&presented(&skewed))
-            .expect("ninety seconds is within the default five minutes");
+            .expect("ninety seconds should be within the default five minutes");
         let tight = configured(&[given("clock_skew", "1m")])
             .verify(&presented(&skewed))
-            .expect_err("ninety seconds is beyond one minute");
+            .expect_err("ninety seconds should be beyond one minute");
         let small = configured(&[("replay_capacity".to_string(), Given::Integer(1))]);
-        small.verify(&presented(&alice())).expect("the first");
+        small
+            .verify(&presented(&alice()))
+            .expect("the first authenticator should be kept");
         let full = small
             .verify(&presented(&skewed))
-            .expect_err("the cache holds one live authenticator");
+            .expect_err("a cache holding one live authenticator should refuse another");
 
         assert!(tight.message.contains("60 seconds of skew"), "{tight}");
         assert!(full.message.contains("have not expired"), "{full}");
@@ -457,8 +483,12 @@ mod tests {
             &authenticator(REALM, &["alice"], NOW - 3_600, 1),
         );
 
-        let named = verifier().verify(&presented(&other)).expect_err("another");
-        let late = verifier().verify(&presented(&stale)).expect_err("stale");
+        let named = verifier()
+            .verify(&presented(&other))
+            .expect_err("an authenticator naming another client should be refused");
+        let late = verifier()
+            .verify(&presented(&stale))
+            .expect_err("an authenticator an hour old should be refused");
 
         assert!(
             named.message.contains("names 'mallory@EXAMPLE.COM'"),
@@ -483,7 +513,9 @@ mod tests {
             SERVICE, REALM, &cipher, &forged,
         ));
 
-        let failure = verifier().verify(&presented(&token)).expect_err("forged");
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("an authenticator not sealed under the session key should be refused");
 
         assert!(failure.message.contains("session key"), "{failure}");
     }
@@ -498,7 +530,9 @@ mod tests {
             NOW + 3_600,
         ));
 
-        let failure = verifier().verify(&claim).expect_err("refused");
+        let failure = verifier()
+            .verify(&claim)
+            .expect_err("the ticket should be refused");
 
         assert!(failure.message.contains("checksum does not match"));
     }
@@ -512,7 +546,9 @@ mod tests {
                 token(&other, &KEY, &["alice"], NOW - 3_600, NOW + 3_600),
             );
 
-        let failure = verifier().verify(&claim).expect_err("refused");
+        let failure = verifier()
+            .verify(&claim)
+            .expect_err("the ticket should be refused");
 
         assert!(
             failure
@@ -528,8 +564,10 @@ mod tests {
 
         let late = verifier()
             .verify(&presented(&expired))
-            .expect_err("expired");
-        let soon = verifier().verify(&presented(&early)).expect_err("early");
+            .expect_err("an expired ticket should be refused");
+        let soon = verifier()
+            .verify(&presented(&early))
+            .expect_err("a ticket before its start should be refused");
 
         assert!(late.message.contains("expired at"));
         assert!(soon.message.contains("not valid before"));
@@ -540,7 +578,9 @@ mod tests {
         let claim = Presented::passed(mechanism::kerberos(), "HTTP/wrong.example@EXAMPLE.COM")
             .with_proof(evidence::KERBEROS_AP_REQ, alice());
 
-        let failure = verifier().verify(&claim).expect_err("refused");
+        let failure = verifier()
+            .verify(&claim)
+            .expect_err("the ticket should be refused");
 
         assert!(failure.message.contains("the claim is"));
     }
@@ -554,7 +594,9 @@ mod tests {
                 .with_evidence(evidence::PRINCIPAL_SERVICE, "HTTP/xmip.example@example.com")
                 .with_proof(evidence::KERBEROS_AP_REQ, &token);
 
-            let conclusion = verifier().conclude(&claim).expect("proven");
+            let conclusion = verifier()
+                .conclude(&claim)
+                .expect("the ticket should be proven");
 
             assert_eq!(
                 conclusion.learned(evidence::PRINCIPAL_USER),
@@ -579,9 +621,15 @@ mod tests {
         let filed = presented(&token)
             .with_evidence(evidence::PRINCIPAL_SERVICE, "HTTP/xmip.example@other.com");
 
-        let class = verifier().verify(&cased).expect_err("refused");
-        let realm = verifier().verify(&filed).expect_err("refused");
-        let host = verifier().conclude(&presented(&token)).expect("proven");
+        let class = verifier()
+            .verify(&cased)
+            .expect_err("the ticket should be refused");
+        let realm = verifier()
+            .verify(&filed)
+            .expect_err("the ticket should be refused");
+        let host = verifier()
+            .conclude(&presented(&token))
+            .expect("the ticket should be proven");
 
         assert_eq!(
             class.message,
@@ -597,8 +645,9 @@ mod tests {
     fn a_password_derived_keytab_opens_a_ticket_sealed_under_the_same_key() {
         let entry =
             KeyEntry::from_password(PRINCIPAL, Some(3), b"s3cret", b"EXAMPLE.COMHTTP", 4096)
-                .expect("a key");
-        let base_key = crypto::string_to_key(b"s3cret", b"EXAMPLE.COMHTTP", 4096).expect("a key");
+                .expect("the password should derive a key");
+        let base_key = crypto::string_to_key(b"s3cret", b"EXAMPLE.COMHTTP", 4096)
+            .expect("the password should derive a key");
         let claim = presented(&token(
             SERVICE,
             &base_key,
@@ -608,7 +657,7 @@ mod tests {
         ));
         let gate = Verifier::new(vec![entry]).with_clock(|| NOW);
 
-        let conclusion = gate.conclude(&claim).expect("proven");
+        let conclusion = gate.conclude(&claim).expect("the ticket should be proven");
 
         assert_eq!(conclusion.proven.as_deref(), Some("bob@EXAMPLE.COM"));
     }
@@ -620,7 +669,7 @@ mod tests {
         assert!(
             verifier()
                 .verify(&bare)
-                .expect_err("refused")
+                .expect_err("the ticket should be refused")
                 .message
                 .contains("kerberos.ap-req")
         );

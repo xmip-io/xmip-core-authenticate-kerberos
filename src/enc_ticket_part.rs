@@ -126,7 +126,7 @@ pub(crate) mod tests {
             .iter()
             .find(|(at, _)| *at == seconds)
             .map(|(_, text)| *text)
-            .expect("a tabulated time");
+            .expect("the test's time should be tabulated");
         tlv(GENERALIZED_TIME, text.as_bytes())
     }
 
@@ -172,7 +172,7 @@ pub(crate) mod tests {
             1_800_000_000 + 3_600,
         );
 
-        let part = EncTicketPart::parse(&sealed).expect("read");
+        let part = EncTicketPart::parse(&sealed).expect("the ticket's part should read");
 
         assert_eq!(part.client_principal(), "alice@EXAMPLE.COM");
         assert_eq!(part.start, 1_800_000_000 - 3_600);
@@ -186,7 +186,8 @@ pub(crate) mod tests {
             &tlv(SEQUENCE, &field(2, &tlv(GENERAL_STRING, b"EXAMPLE.COM"))),
         );
 
-        let failure = EncTicketPart::parse(&part).expect_err("refused");
+        let failure = EncTicketPart::parse(&part)
+            .expect_err("a part without its client name should be refused");
 
         assert!(failure.message.contains("has no client name"), "{failure}");
     }
