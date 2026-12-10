@@ -96,7 +96,7 @@ pub(crate) mod tests {
     fn an_opened_authenticator_reads_the_client_and_its_clock() {
         let read =
             Authenticator::parse(&authenticator("EXAMPLE.COM", &["alice"], 1_800_000_000, 7))
-                .expect("read");
+                .expect("the authenticator should read");
 
         assert_eq!(read.client_principal(), "alice@EXAMPLE.COM");
         assert_eq!((read.time, read.microseconds), (1_800_000_000, 7));
@@ -109,7 +109,8 @@ pub(crate) mod tests {
         fields.extend(field(4, &tlv(INTEGER, &[1])));
         let part = tlv(application(AUTHENTICATOR), &tlv(SEQUENCE, &fields));
 
-        let failure = Authenticator::parse(&part).expect_err("refused");
+        let failure = Authenticator::parse(&part)
+            .expect_err("an authenticator without its ctime should be refused");
 
         assert!(failure.message.contains("has no ctime"), "{failure}");
     }

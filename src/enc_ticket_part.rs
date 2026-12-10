@@ -12,6 +12,7 @@
 
 use asn1::{Element, SEQUENCE, application};
 use authenticate::AuthenticateError;
+use authenticate::zeroed::Zeroizing;
 use identify::kerberos::{principal, required, string, time, written};
 
 /// The application tag of an `EncTicketPart`.
@@ -39,8 +40,8 @@ pub struct EncTicketPart {
 pub struct SessionKey {
     /// The encryption type the key is for: 18 is `aes256-cts-hmac-sha1-96`.
     pub key_type: u32,
-    /// The key itself.
-    pub value: Vec<u8>,
+    /// The key itself, zeroed as it is dropped.
+    pub value: Zeroizing<Vec<u8>>,
 }
 
 /// The key is a secret and not printed; its type says which it is.
@@ -91,7 +92,7 @@ impl EncTicketPart {
             key_type: required(&key, 0, "session key type")?
                 .integer()
                 .ok_or_else(|| AuthenticateError::new("the session key's type is not read"))?,
-            value: required(&key, 1, "session key value")?.content.to_vec(),
+            value: Zeroizing::new(required(&key, 1, "session key value")?.content.to_vec()),
         };
 
         Ok(Self {
@@ -126,7 +127,7 @@ pub(crate) mod tests {
             .iter()
             .find(|(at, _)| *at == seconds)
             .map(|(_, text)| *text)
-            .expect("a tabulated time");
+            .expect("the test's time should be tabulated");
         tlv(GENERALIZED_TIME, text.as_bytes())
     }
 
@@ -172,7 +173,7 @@ pub(crate) mod tests {
             1_800_000_000 + 3_600,
         );
 
-        let part = EncTicketPart::parse(&sealed).expect("read");
+        let part = EncTicketPart::parse(&sealed).expect("the ticket's part should read");
 
         assert_eq!(part.client_principal(), "alice@EXAMPLE.COM");
         assert_eq!(part.start, 1_800_000_000 - 3_600);
@@ -186,7 +187,8 @@ pub(crate) mod tests {
             &tlv(SEQUENCE, &field(2, &tlv(GENERAL_STRING, b"EXAMPLE.COM"))),
         );
 
-        let failure = EncTicketPart::parse(&part).expect_err("refused");
+        let failure = EncTicketPart::parse(&part)
+            .expect_err("a part without its client name should be refused");
 
         assert!(failure.message.contains("has no client name"), "{failure}");
     }
