@@ -105,16 +105,15 @@ fn derive(base: &Aes256, usage: u32, variant: u8) -> Zeroizing<[u8; KEY_LENGTH]>
 }
 
 /// DK(base, constant): DR, a block encrypted after the last, then, for AES,
-/// an identity random-to-key.
+/// an identity random-to-key. The block is encrypted where it lies and
+/// wiped: from the first time on it is a half of the key.
 fn derive_from(base: &Aes256, constant: &[u8]) -> Zeroizing<[u8; KEY_LENGTH]> {
     let mut key = Zeroizing::new([0u8; KEY_LENGTH]);
-    let mut block = n_fold::<BLOCK>(constant);
+    let mut block = Zeroizing::new(n_fold::<BLOCK>(constant));
     let (blocks, _) = key.as_chunks_mut::<BLOCK>();
     for chunk in blocks {
-        let mut cipher_block = Array::from(block);
-        base.encrypt_block(&mut cipher_block);
-        block = cipher_block.into();
-        *chunk = block;
+        base.encrypt_block((&mut *block).into());
+        chunk.copy_from_slice(block.as_slice());
     }
     key
 }
