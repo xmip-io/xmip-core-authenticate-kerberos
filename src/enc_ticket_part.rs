@@ -10,13 +10,17 @@
 //! `principal`, its string and times with the same capability's `string` and
 //! `time`, on the estate's one X.690 reader.
 
-use asn1::{Element, SEQUENCE, application};
+use asn1::{BIT_STRING, Element, SEQUENCE, application};
 use authenticate::AuthenticateError;
 use authenticate::zeroed::Zeroizing;
 use identify::kerberos::{principal, required, string, time, written};
 
 /// The application tag of an `EncTicketPart`.
 const ENC_TICKET_PART: u8 = 3;
+
+/// The ticket flag `invalid`, bit 7 of `TicketFlags` (RFC 4120 section
+/// 5.3): a postdated ticket the KDC has not validated yet.
+const INVALID: u8 = 0x01;
 
 /// What the ticket's cipher held once the node's key opened it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,7 +69,10 @@ impl EncTicketPart {
     /// # Errors
     ///
     /// Where the bytes are not an `EncTicketPart`, or it lacks a client
-    /// realm, a client name, an `authtime` or an `endtime`.
+    /// realm, a client name, an `authtime`, an `endtime` or its flags, and
+    /// where its flags say it is invalid: a postdated ticket, which a
+    /// service refuses until the KDC has validated it (RFC 4120 section
+    /// 3.2.3, `KRB_AP_ERR_TKT_NYV`).
     pub fn parse(plaintext: &[u8]) -> Result<Self, AuthenticateError> {
         let part = Element::expect(plaintext, application(ENC_TICKET_PART), "an EncTicketPart")?;
         let part = Element::expect(part.content, SEQUENCE, "an EncTicketPart")?;
@@ -94,6 +101,18 @@ impl EncTicketPart {
                 .ok_or_else(|| AuthenticateError::new("the session key's type is not read"))?,
             value: Zeroizing::new(required(&key, 1, "session key value")?.content.to_vec()),
         };
+
+        let flags = required(&part, 0, "flags")?;
+        let (BIT_STRING, [_unused, first, ..]) = (flags.tag, flags.content) else {
+            return Err(AuthenticateError::new(
+                "the ticket's flags are not TicketFlags",
+            ));
+        };
+        if first & INVALID != 0 {
+            return Err(AuthenticateError::new(
+                "the ticket is marked invalid: it is postdated and its KDC has not validated it",
+            ));
+        }
 
         Ok(Self {
             client_realm,
@@ -178,6 +197,27 @@ pub(crate) mod tests {
         assert_eq!(part.client_principal(), "alice@EXAMPLE.COM");
         assert_eq!(part.start, 1_800_000_000 - 3_600);
         assert_eq!(part.end, 1_800_000_000 + 3_600);
+    }
+
+    #[test]
+    fn a_ticket_its_kdc_marked_invalid_is_refused_within_its_window() {
+        let sealed = enc_ticket_part(
+            "EXAMPLE.COM",
+            &["alice"],
+            1_800_000_000 - 3_600,
+            1_800_000_000 + 3_600,
+        );
+        let clear = field(0, &tlv(BIT_STRING, &[0, 0, 0, 0, 0]));
+        let at = sealed
+            .windows(clear.len())
+            .position(|bytes| bytes == clear)
+            .expect("the flags");
+        let mut marked = sealed;
+        marked[at + clear.len() - 4] = INVALID;
+
+        let failure = EncTicketPart::parse(&marked).expect_err("an invalid ticket");
+
+        assert!(failure.message.contains("marked invalid"), "{failure}");
     }
 
     #[test]
